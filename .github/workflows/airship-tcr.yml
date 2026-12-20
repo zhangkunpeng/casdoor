@@ -40,20 +40,32 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Build the standalone Casdoor image
+        run: |
+          docker buildx build --platform linux/amd64 --target STANDARD \
+            --output "type=docker,dest=$RUNNER_TEMP/casdoor.tar" \
+            --build-arg "VERSION=$VERSION" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --tag "$IMAGE" .
+
+      - name: Configure chunked uploads to TCR
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir -p bin
+          cd bin
+          curl -fsSL --retry 3 https://github.com/regclient/regclient/releases/download/v0.12.0/regctl-linux-amd64 -o regctl
+          echo '5d29de7d03b04b50e03d7504bf57430d0d0cb434ffa126989b09960f1b0180e4  regctl' | sha256sum --check
+          chmod +x regctl
+          ./regctl registry set "$REGISTRY" --blob-max 2097152 --blob-chunk 2097152
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
       - name: Log in to TCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ secrets.TCR_USERNAME }}
           password: ${{ secrets.TCR_PASSWORD }}
-
-      - name: Build the standalone Casdoor image
-        run: |
-          docker buildx build --load --platform linux/amd64 --target STANDARD \
-            --build-arg "VERSION=$VERSION" \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            --label "org.opencontainers.image.version=$VERSION" \
-            --tag "$IMAGE" .
 
       - name: Publish only the current branch head
         env:
@@ -66,7 +78,10 @@ jobs:
               echo "Skipping a superseded commit."
               exit 0
             fi
-            if timeout --kill-after=30s 15m docker push "$IMAGE"; then
+            if timeout --kill-after=30s 15m regctl image import "$IMAGE" "$RUNNER_TEMP/casdoor.tar"; then
+              regctl image inspect "$IMAGE" --format raw-body |
+                jq -e --arg sha "$GITHUB_SHA" '.config.Labels["org.opencontainers.image.revision"] == $sha'
+              regctl image digest "$IMAGE"
               exit 0
             fi
             if [[ "$attempt" == 3 ]]; then
