@@ -59,9 +59,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          head_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/${GITHUB_REF#refs/}" --jq '.object.sha')
-          if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
-            echo "Skipping a superseded commit."
-            exit 0
-          fi
-          docker push "$IMAGE"
+          # Retry the same image so TCR can reuse layers uploaded before a stall.
+          for attempt in 1 2 3; do
+            head_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/${GITHUB_REF#refs/}" --jq '.object.sha')
+            if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
+              echo "Skipping a superseded commit."
+              exit 0
+            fi
+            if timeout --kill-after=30s 15m docker push "$IMAGE"; then
+              exit 0
+            fi
+            if [[ "$attempt" == 3 ]]; then
+              echo "::error::TCR push failed after three attempts."
+              exit 1
+            fi
+            echo "::warning::TCR push attempt $attempt failed. Retrying in 15 seconds."
+            sleep 15
+          done
