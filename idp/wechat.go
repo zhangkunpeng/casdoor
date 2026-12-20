@@ -45,6 +45,7 @@ type WeChatIdProvider struct {
 
 type WechatCacheMapValue struct {
 	IsScanned     bool
+	WechatOpenId  string
 	WechatUnionId string
 	ProviderName  string
 }
@@ -193,23 +194,24 @@ func (idp *WeChatIdProvider) GetUserInfo(token *oauth2.Token) (*UserInfo, error)
 	accessToken := token.AccessToken
 
 	if strings.HasPrefix(accessToken, "wechat_oa:") {
-		Lock.RLock()
-		mapValue, ok := WechatCacheMap[accessToken[10:]]
-		Lock.RUnlock()
-
-		if !ok || mapValue.WechatUnionId == "" {
-			return nil, fmt.Errorf("error ticket")
-		}
-
 		Lock.Lock()
+		mapValue, ok := WechatCacheMap[accessToken[10:]]
 		delete(WechatCacheMap, accessToken[10:])
 		Lock.Unlock()
 
+		if !ok || mapValue.WechatOpenId == "" {
+			return nil, fmt.Errorf("error ticket")
+		}
+
 		userInfo := UserInfo{
-			Id:          mapValue.WechatUnionId,
-			Username:    "wx_user_" + mapValue.WechatUnionId,
-			DisplayName: "wx_user_" + mapValue.WechatUnionId,
+			Id:          mapValue.WechatOpenId,
+			Username:    "wx_user_" + mapValue.WechatOpenId,
+			DisplayName: "wx_user_" + mapValue.WechatOpenId,
 			AvatarUrl:   "",
+			UnionId:     mapValue.WechatUnionId,
+		}
+		if mapValue.WechatUnionId != "" {
+			userInfo.Extra = map[string]string{"wechat_unionid": mapValue.WechatUnionId}
 		}
 		return &userInfo, nil
 	}
@@ -262,13 +264,16 @@ func BuildWechatOpenIdKey(appId string) string {
 }
 
 func GetWechatOfficialAccountAccessToken(clientId string, clientSecret string) (string, string, error) {
+	return getWechatOfficialAccountAccessToken(&http.Client{}, clientId, clientSecret)
+}
+
+func getWechatOfficialAccountAccessToken(client *http.Client, clientId string, clientSecret string) (string, string, error) {
 	accessTokenUrl := fmt.Sprintf("https://api.weixin.qq.com/cgi-bin/token?grant_type=client_credential&appid=%s&secret=%s", clientId, clientSecret)
 	request, err := http.NewRequest("GET", accessTokenUrl, nil)
 	if err != nil {
 		return "", "", err
 	}
 
-	client := new(http.Client)
 	resp, err := client.Do(request)
 	if err != nil {
 		return "", "", err

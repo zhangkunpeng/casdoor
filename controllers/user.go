@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
@@ -347,6 +348,7 @@ func (c *ApiController) UpdateUser() {
 
 	if columnsStr != "" {
 		mergedUser := *oldUser
+		mergedUser.Properties = maps.Clone(oldUser.Properties)
 		if err = json.Unmarshal(c.Ctx.Input.RequestBody, &mergedUser); err != nil {
 			c.ResponseError(err.Error())
 			return

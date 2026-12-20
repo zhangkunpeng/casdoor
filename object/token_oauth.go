@@ -26,6 +26,7 @@ import (
 	"github.com/casdoor/casdoor/idp"
 	"github.com/casdoor/casdoor/util"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/xorm-io/xorm"
 )
 
 func GetOAuthToken(grantType string, clientId string, clientSecret string, code string, verifier string, scope string, nonce string, username string, password string, countryCode string, host string, refreshToken string, tag string, avatar string, phoneCode string, phoneRequired bool, lang string, subjectToken string, subjectTokenType string, actorToken string, actorTokenType string, requestedTokenType string, assertion string, clientAssertion string, clientAssertionType string, audience string, resource string, dpopProof string, clientIp string, connection string, taskOptions *TaskTokenOptions) (interface{}, error) {
@@ -457,6 +458,31 @@ func getApplicationToken(application *Application, scope string, resource string
 		Type:  "application",
 	}
 
+	if grantType == "client_credentials" && !application.IsShared && application.TokenFormat == "JWT-Custom" && util.InSlice(application.TokenFields, "Permissions") {
+		// A machine subject receives direct grants from its own organization.
+		// Resolving it as a user could inherit grants from a same-named account.
+		permissions, err := getPermissionsByUser(nullUser.Id)
+		if err != nil {
+			return nil, nil, err
+		}
+		now := time.Now()
+		for _, permission := range permissions {
+			if permission.Owner != application.Organization || !permission.IsEnabled || permission.State != "Approved" || isPermissionExpired(permission, now) {
+				continue
+			}
+			nullUser.Permissions = append(nullUser.Permissions, &Permission{
+				Owner:        permission.Owner,
+				Name:         permission.Name,
+				ResourceType: permission.ResourceType,
+				Resources:    permission.Resources,
+				Actions:      permission.Actions,
+				Effect:       permission.Effect,
+				IsEnabled:    permission.IsEnabled,
+				ExpireTime:   permission.ExpireTime,
+			})
+		}
+	}
+
 	accessToken, _, _, tokenName, err := generateJwtToken(application, nullUser, "", "", "", scope, resource, host)
 	if err != nil {
 		return nil, &TokenError{
@@ -676,15 +702,15 @@ func GetTokenByUserWithAuth(application *Application, user *User, scope string, 
 	return token, nil
 }
 
-func getUserByWechatMiniProgramPhone(owner string, e164Phone string, nationalPhone string) (*User, error) {
-	user, err := GetUserByPhone(owner, e164Phone)
+func getUserByWechatMiniProgramPhone(query xorm.Interface, owner string, e164Phone string, nationalPhone string) (*User, error) {
+	user, err := getUserByPhone(query, owner, e164Phone)
 	if err != nil || user != nil {
 		return user, err
 	}
 
 	// users created before country codes were stored
 	user = &User{}
-	existed, err := ormer.Engine.Where("owner = ? and phone = ? and country_code = ''", owner, nationalPhone).Get(user)
+	existed, err := query.Where("owner = ? and phone = ? and country_code = ''", owner, nationalPhone).Get(user)
 	if err != nil || !existed {
 		return nil, err
 	}
@@ -721,16 +747,26 @@ func GetWechatMiniProgramToken(application *Application, code string, phoneCode 
 			ErrorDescription: "the wechat mini program session is invalid",
 		}, nil
 	}
-	user, err := getUserByWechatId(application.Organization, openId, unionId)
+	keepOpenId := unionId != "" && UseWechatOpenIdStorage(application.Organization)
+	var user *User
+	if keepOpenId {
+		release, lockErr := LockWechatUnionID(application.Organization, unionId)
+		if lockErr != nil {
+			return nil, nil, lockErr
+		}
+		defer release()
+		user, err = GetUserByStoredWechatUnionId(application.Organization, unionId)
+		if err == nil && user == nil && openId != "" {
+			user, err = getUserByWechatId(application.Organization, openId, "")
+		}
+	} else {
+		user, err = getUserByWechatId(application.Organization, openId, unionId)
+		if err == nil && user == nil {
+			user, err = GetUserByWechatUnionId(application.Organization, unionId)
+		}
+	}
 	if err != nil {
 		return nil, nil, err
-	}
-	if user == nil {
-		// a member who signed in through the website or official account app of the same open platform account
-		user, err = GetUserByWechatUnionId(application.Organization, unionId)
-		if err != nil {
-			return nil, nil, err
-		}
 	}
 
 	phone, countryCode := "", ""
@@ -744,7 +780,7 @@ func GetWechatMiniProgramToken(application *Application, code string, phoneCode 
 		}
 		phone, countryCode = util.ParseE164Phone(e164Phone)
 
-		user, err = getUserByWechatMiniProgramPhone(application.Organization, e164Phone, phone)
+		user, err = getUserByWechatMiniProgramPhone(ormer.Engine, application.Organization, e164Phone, phone)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -759,15 +795,18 @@ func GetWechatMiniProgramToken(application *Application, code string, phoneCode 
 				}, nil
 			}
 
-			user.WeChat = openId
-			if user.Properties == nil {
-				user.Properties = map[string]string{}
-			}
-			user.Properties[UserPropertiesWechatOpenId] = openId
-			if unionId != "" {
-				user.Properties[UserPropertiesWechatUnionId] = unionId
-			}
-			_, err = UpdateUser(user.GetId(), user, []string{"wechat", "properties"}, false)
+			_, err = mutateUser(user, func(tx *xorm.Session, current *User) error {
+				matched, err := getUserByWechatMiniProgramPhone(tx, application.Organization, e164Phone, phone)
+				if err != nil {
+					return err
+				}
+				if matched == nil || matched.Id != current.Id || matched.Name != current.Name || current.WeChat != "" {
+					return errUserMutationUnavailable
+				}
+				setWechatIdentity(current, openId, unionId)
+				current.PhoneVerified = true
+				return nil
+			})
 			if err != nil {
 				return nil, nil, err
 			}
@@ -809,6 +848,7 @@ func GetWechatMiniProgramToken(application *Application, code string, phoneCode 
 			Name:              name,
 			Avatar:            avatar,
 			Phone:             phone,
+			PhoneVerified:     phone != "",
 			CountryCode:       countryCode,
 			SignupApplication: application.Name,
 			WeChat:            openId,
@@ -831,6 +871,16 @@ func GetWechatMiniProgramToken(application *Application, code string, phoneCode 
 
 	if tokenError := getInactiveUserTokenError(user); tokenError != nil {
 		return nil, tokenError, nil
+	}
+
+	if keepOpenId && openId != "" && (user.WeChat != openId || user.Properties[UserPropertiesWechatUnionId] != unionId ||
+		user.Properties[UserPropertiesWechatOpenId] != openId) {
+		if _, err = mutateUser(user, func(_ *xorm.Session, current *User) error {
+			setWechatIdentity(current, openId, unionId)
+			return nil
+		}); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	err = ExtendUserWithRolesAndPermissions(user)
@@ -867,6 +917,14 @@ func GetWechatMiniProgramToken(application *Application, code string, phoneCode 
 		return nil, nil, err
 	}
 	return token, nil, nil
+}
+
+func setWechatIdentity(user *User, openId, unionId string) {
+	user.WeChat = openId
+	setUserProperty(user, UserPropertiesWechatOpenId, openId)
+	if unionId != "" {
+		setUserProperty(user, UserPropertiesWechatUnionId, unionId)
+	}
 }
 
 // GetTokenExchangeToken handles the Token Exchange Grant flow (RFC 8693).

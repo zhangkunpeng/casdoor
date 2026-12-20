@@ -17,6 +17,8 @@ package object
 import (
 	"fmt"
 	"time"
+
+	"github.com/xorm-io/xorm"
 )
 
 var (
@@ -25,8 +27,8 @@ var (
 	originalDatabaseWriteTimeout     = 30 * time.Second
 )
 
-func getDbSyncerForUser(user *User) (*Syncer, error) {
-	syncers, err := GetSyncers("admin")
+func getDbSyncerForUser(user *User, query xorm.Interface) (*Syncer, error) {
+	syncers, err := getSyncers(query, "admin")
 	if err != nil {
 		return nil, err
 	}

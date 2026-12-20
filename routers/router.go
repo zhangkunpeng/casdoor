@@ -540,6 +540,7 @@ func InitAPI() {
 	web.Router("/api/login/oauth/ciba-request", &controllers.ApiController{}, "GET:GetCibaRequest")
 	web.Router("/api/login/oauth/ciba-answer", &controllers.ApiController{}, "POST:AnswerCibaRequest")
 	web.Router("/api/login/oauth/ciba-passkey-begin", &controllers.ApiController{}, "GET:BeginCibaPasskey")
+	web.Router("/api/login/oauth/member-phone", &controllers.ApiController{}, "POST:MemberPhone")
 	web.Router("/api/oauth/register", &controllers.ApiController{}, "POST:DynamicClientRegister")
 	web.Router("/api/oauth/register/:clientId", &controllers.ApiController{}, "GET:DynamicClientRead;PUT:DynamicClientUpdate;DELETE:DynamicClientDelete")
 
