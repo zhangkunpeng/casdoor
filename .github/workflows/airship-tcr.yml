@@ -49,7 +49,7 @@ jobs:
             --label "org.opencontainers.image.version=$VERSION" \
             --tag "$IMAGE" .
 
-      - name: Configure chunked uploads to TCR
+      - name: Install regctl
         working-directory: ${{ runner.temp }}
         run: |
           mkdir -p bin
@@ -57,7 +57,6 @@ jobs:
           curl -fsSL --retry 3 https://github.com/regclient/regclient/releases/download/v0.12.0/regctl-linux-amd64 -o regctl
           echo '5d29de7d03b04b50e03d7504bf57430d0d0cb434ffa126989b09960f1b0180e4  regctl' | sha256sum --check
           chmod +x regctl
-          ./regctl registry set "$REGISTRY" --blob-max 2097152 --blob-chunk 2097152
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: Log in to TCR
@@ -71,6 +70,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # registry set checks connectivity, so Docker login must run first.
+          regctl registry set "$REGISTRY" --blob-max 2097152 --blob-chunk 2097152
           # Retry the same image so TCR can reuse layers uploaded before a stall.
           for attempt in 1 2 3; do
             head_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/${GITHUB_REF#refs/}" --jq '.object.sha')
